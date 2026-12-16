@@ -22,7 +22,7 @@ use frame_support::{
 	traits::{
 		fungible::{Balanced, Credit, Imbalance, Inspect},
 		tokens::imbalance::{ImbalanceAccounting, UnsafeManualAccounting},
-		Get, Imbalance as ImbalanceT, OnUnbalanced as OnUnbalancedT,
+		Contains, Get, Imbalance as ImbalanceT, OnUnbalanced as OnUnbalancedT,
 	},
 	weights::{
 		constants::{WEIGHT_PROOF_SIZE_PER_MB, WEIGHT_REF_TIME_PER_SECOND},
@@ -30,7 +30,10 @@ use frame_support::{
 	},
 };
 use sp_runtime::traits::{Saturating, Zero};
-use xcm::latest::{prelude::*, GetWeight, Weight};
+use xcm::{
+	latest::{prelude::*, GetWeight, Weight},
+	RECURSION_LIMIT,
+};
 use xcm_executor::{
 	traits::{WeightBounds, WeightTrader},
 	AssetsInHolding,
@@ -240,6 +243,69 @@ impl TakeRevenue for () {
 ///
 /// The constant `Get` type parameter should be the fungible ID, the amount of it required for one
 /// second of weight and the amount required for 1 MB of proof.
+/// A [`WeightBounds`] that weighs like `Inner` and gives a `Reserve` of metered weight to each
+/// message that names an asset matched by `Metered`.
+///
+/// `Metered` matches the assets whose `AssetTransactor` does work that is metered while it runs
+/// (see [`xcm_executor::metered_weight`]), such as calling a smart contract. `Inner` weighs the
+/// instructions that move them like any other asset: the work that depends on the asset is
+/// paid for as it is used, out of the reserve.
+///
+/// `Reserve` is the most metered weight that one message can use, however many assets it moves.
+/// Only messages that name a metered asset get it, since a metered asset can only get into the
+/// holding register through an instruction that names it. That is an instruction that takes
+/// `Assets`: a wildcard only ever matches what is already in holding. A message that moves a
+/// metered asset without this weigher matching it has no metered weight, and fails to move it.
+pub struct WithMeteredWeightReserve<Inner, Metered, Reserve>(
+	PhantomData<(Inner, Metered, Reserve)>,
+);
+
+impl<C, Inner, Metered, Reserve> WeightBounds<C>
+	for WithMeteredWeightReserve<Inner, Metered, Reserve>
+where
+	Inner: WeightBounds<C>,
+	Metered: Contains<Location>,
+	Reserve: Get<Weight>,
+{
+	fn weight(message: &mut Xcm<C>, weight_limit: Weight) -> Result<Weight, InstructionError> {
+		Inner::weight(message, weight_limit)
+	}
+
+	fn instr_weight(instruction: &mut Instruction<C>) -> Result<Weight, XcmError> {
+		Inner::instr_weight(instruction)
+	}
+
+	fn metered_weight_reserve(message: &Xcm<C>) -> Weight {
+		if names_asset_of::<Metered, C>(&message.0, 0) {
+			Reserve::get()
+		} else {
+			Weight::zero()
+		}
+	}
+}
+
+/// Whether `instructions`, or a program nested in them, name an asset matched by `Ids`.
+fn names_asset_of<Ids: Contains<Location>, C>(instructions: &[Instruction<C>], depth: u8) -> bool {
+	// A message nested this deep is not executed. Counting it in is the safe answer.
+	if depth > RECURSION_LIMIT {
+		return true;
+	}
+	let any_of = |assets: &Assets| assets.inner().iter().any(|asset| Ids::contains(&asset.id.0));
+	instructions.iter().any(|instruction| match instruction {
+		WithdrawAsset(assets) |
+		ReserveAssetDeposited(assets) |
+		ReceiveTeleportedAsset(assets) |
+		ClaimAsset { assets, .. } |
+		TransferAsset { assets, .. } |
+		TransferReserveAsset { assets, .. } |
+		ExchangeAsset { want: assets, .. } => any_of(assets),
+		SetAppendix(xcm) | SetErrorHandler(xcm) | ExecuteWithOrigin { xcm, .. } => {
+			names_asset_of::<Ids, C>(&xcm.0, depth + 1)
+		},
+		_ => false,
+	})
+}
+
 pub struct FixedRateOfFungible<T: Get<(AssetId, u128, u128)>, R: TakeRevenue>(
 	Weight,
 	AssetsInHolding,
