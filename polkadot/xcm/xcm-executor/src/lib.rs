@@ -1109,6 +1109,12 @@ impl<Config: config::Config> XcmExecutor<Config> {
 
 	/// Accounts for the metered weight `used` by an instruction, and buys it with the fees in
 	/// `escrow`, if any. What is left of them goes back to the fees register.
+	///
+	/// The escrow held the price of all the metered weight that the instruction could use when
+	/// it started. If it no longer buys what the instruction used, the price of weight went up
+	/// while the instruction ran, which the code that the instruction called can cause: a
+	/// trader may price weight through a pool that a contract can trade on. The message then
+	/// forfeits the whole escrow, or it would have used the weight for free.
 	fn settle_metered_weight(&mut self, used: Weight, escrow: AssetsInHolding) {
 		self.metered_weight_left.saturating_reduce(used);
 		if escrow.is_empty() {
@@ -1118,8 +1124,9 @@ impl<Config: config::Config> XcmExecutor<Config> {
 			self.fees.subsume_assets(escrow);
 			return;
 		}
-		// The escrow holds the price of at least `used`, so this cannot fail unless the trader
-		// prices less weight higher. The purchase is transactional like any other.
+		// The purchase is transactional like any other: a failed one is rolled back, and hands
+		// the payment back untouched.
+		let mut forfeited = None;
 		let result = Config::TransactionalProcessor::process(|| {
 			match self.trader.buy_weight(used, escrow, &self.context) {
 				Ok(unspent) => {
@@ -1127,18 +1134,23 @@ impl<Config: config::Config> XcmExecutor<Config> {
 					Ok(())
 				},
 				Err((payment, error)) => {
-					self.fees.subsume_assets(payment);
+					forfeited = Some(payment);
 					Err(error)
 				},
 			}
 		});
 		if let Err(error) = result {
-			tracing::error!(
+			tracing::debug!(
 				target: "xcm::metered_weight",
 				?error,
 				?used,
-				"Failed to buy the metered weight that an instruction used",
+				?forfeited,
+				"Escrow does not buy the metered weight that an instruction used, forfeiting it",
 			);
+			// Dropping the fees burns them. This has to happen here, after the rollback of the
+			// failed purchase: a burn inside of it would be undone, leaving the fees counted in
+			// the total issuance without a balance holding them.
+			drop(forfeited);
 		}
 	}
 
