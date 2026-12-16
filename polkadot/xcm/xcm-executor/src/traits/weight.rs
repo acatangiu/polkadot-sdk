@@ -38,7 +38,8 @@ pub trait WeightBounds<RuntimeCall> {
 	/// [`Self::weight`] is paid for before the message executes. This reserve is not: it only
 	/// bounds what the message can use, so that whoever executes the message can set it aside in
 	/// the block. The executor meters the work against it, charges the message for the part
-	/// used, and reports the rest as unused. See [`crate::metered_weight`].
+	/// used, and reports the rest as unused. See
+	/// [`TransactAsset::metered_weight_limit`](super::TransactAsset::metered_weight_limit).
 	///
 	/// The default is no reserve: all work is covered by [`Self::weight`].
 	fn metered_weight_reserve(_message: &Xcm<RuntimeCall>) -> Weight {

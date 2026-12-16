@@ -214,7 +214,8 @@ pub type PoolFungiblesTransactor = FungiblesAdapter<
 parameter_types! {
 	/// The most weight that one call into an ERC20 contract may use. An OpenZeppelin ERC20
 	/// `transfer` measured `ref_time: 568_430_060, proof_size: 44_228`. The call uses metered
-	/// weight: the message pays for what the call used, not for this limit.
+	/// weight: the message buys this limit before the call and is refunded what the call did
+	/// not use.
 	pub const ERC20TransferGasLimit: Weight = Weight::from_parts(1_500_000_000, 128 * 1024);
 	/// The most metered weight that one XCM can use for all of its calls into ERC20 contracts:
 	/// four calls at `ERC20TransferGasLimit`. Whoever executes a message that names an ERC20
@@ -452,7 +453,7 @@ pub type Weigher = WithMeteredWeightReserve<
 		RuntimeCall,
 		MaxInstructions,
 	>,
-	assets_common::IsLocalAccountKey20,
+	AssetTransactors,
 	XcmMeteredWeightReserve,
 >;
 

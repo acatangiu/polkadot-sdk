@@ -15,11 +15,12 @@
 // along with Polkadot.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Unit tests for metered weight: the weight that asset transactors use beyond the weight of
-//! the instruction, see [`crate::metered_weight`].
+//! the instruction, see [`TransactAsset::metered_weight_limit`](crate::traits::TransactAsset).
 //!
 //! `TestWeigher` weighs every message `(2, 2)`, which costs `4` of `Here`: `TestTrader` prices
-//! weight at `ref_time * proof_size`. Each withdrawal and deposit of [`metered_asset_id`] uses
-//! [`COST`] of metered weight, which costs `9`.
+//! weight at `ref_time + proof_size` here. Each withdrawal and deposit of [`metered_asset_id`]
+//! uses [`COST`] of metered weight, which costs `6`, and may use up to [`LIMIT`], which costs
+//! `8`.
 
 use xcm::prelude::*;
 
@@ -33,6 +34,8 @@ const RECIPIENT: [u8; 32] = [1; 32];
 const INSTRUCTIONS: Weight = Weight::from_parts(2, 2);
 /// The metered weight that one withdrawal or deposit of the metered asset uses.
 const COST: Weight = Weight::from_parts(3, 3);
+/// The most metered weight that one withdrawal or deposit of the metered asset may use.
+const LIMIT: Weight = Weight::from_parts(4, 4);
 /// The metered weight reserve of every message.
 const RESERVE: Weight = Weight::from_parts(10, 10);
 
@@ -42,8 +45,9 @@ fn metered_asset(amount: u128) -> Asset {
 
 /// Gives `SENDER` `1000` of `Here` and `10` of the metered asset.
 fn setup(reserve: Weight) {
+	set_linear_weight_price();
 	set_metered_weight_reserve(reserve);
-	set_metered_asset_cost(COST);
+	set_metered_asset_cost(COST, LIMIT);
 	add_asset(SENDER, (Here, 1000u128));
 	add_asset(SENDER, metered_asset(10));
 }
@@ -116,7 +120,7 @@ fn message_weight_includes_the_reserve() {
 }
 
 #[test]
-fn pay_fees_message_buys_the_metered_weight_it_uses() {
+fn pay_fees_message_pays_for_the_metered_weight_it_uses() {
 	setup(RESERVE);
 
 	let outcome = execute(paying_transfer(500));
@@ -125,20 +129,22 @@ fn pay_fees_message_buys_the_metered_weight_it_uses() {
 	assert_eq!(outcome, Outcome::Complete { used: INSTRUCTIONS + COST + COST });
 	assert_eq!(metered_balance(RECIPIENT), 10);
 	assert_eq!(here_balance(RECIPIENT), 500);
-	// `PayFees` bought the instructions for `4`, and each move bought its `COST` for `9`. The
-	// rest of the fees is left over.
-	assert_eq!(here_balance(TRAPPED_ASSETS), 500 - 4 - 9 - 9);
+	// `PayFees` bought the instructions for `4`. Each move bought more metered weight than it
+	// used and got the rest refunded, which leaves it having paid `6` for its `COST`. The rest
+	// of the fees is left over.
+	assert_eq!(here_balance(TRAPPED_ASSETS), 500 - 4 - 6 - 6);
 }
 
 #[test]
 fn metered_weight_is_limited_by_what_the_fees_register_can_pay() {
 	setup(RESERVE);
 
-	// `25` is left in the fees register after `PayFees`: a quarter of the price of `RESERVE`,
-	// which pays for a budget of `(2, 2)` at a price of `4`. That is less than `COST`.
+	// `5` is left in the fees register after `PayFees`. `LIMIT` costs `8`, so the register
+	// pays for five eighths of it, rounded down: `(2, 2)` at a price of `4`. That is less than
+	// `COST`.
 	let xcm = Xcm::<TestCall>::builder()
 		.withdraw_asset((Here, 1000u128))
-		.pay_fees((Here, 4u128 + 25))
+		.pay_fees((Here, 4u128 + 5))
 		.withdraw_asset(metered_asset(10))
 		.build();
 	let outcome = execute(xcm);
@@ -154,10 +160,10 @@ fn metered_weight_is_limited_by_what_the_fees_register_can_pay() {
 }
 
 #[test]
-fn escrow_is_forfeited_if_it_no_longer_buys_the_metered_weight_used() {
+fn metered_weight_is_paid_for_before_it_is_used() {
 	setup(RESERVE);
-	// The withdrawal makes weight a hundred times as expensive while it runs.
-	set_weight_price_after_metered_move(100);
+	// The withdrawal makes weight unaffordable while it runs: no purchase goes through after.
+	set_fail_buy_weight_after_metered_move();
 	let xcm = Xcm::<TestCall>::builder()
 		.withdraw_asset((Here, 1000u128))
 		.pay_fees((Here, 500u128))
@@ -166,13 +172,33 @@ fn escrow_is_forfeited_if_it_no_longer_buys_the_metered_weight_used() {
 
 	let outcome = execute(xcm);
 
-	// The withdrawal itself went through, and the weight it used counts.
 	assert_eq!(outcome, Outcome::Complete { used: INSTRUCTIONS + COST });
 	assert_eq!(metered_balance(TRAPPED_ASSETS), 10);
-	// `100` was set aside for the withdrawal: the price of `RESERVE` before it ran. The `COST`
-	// it used now costs `900`, which the escrow does not buy, so all of it is forfeited
-	// instead of going back to the fees register.
-	assert_eq!(here_balance(TRAPPED_ASSETS), 1000 - 4 - 100);
+	// The withdrawal had bought its `LIMIT` before it ran, so its `COST` is paid for all the
+	// same, and the part of `LIMIT` it did not use is refunded.
+	assert_eq!(here_balance(TRAPPED_ASSETS), 1000 - 4 - 6);
+}
+
+#[test]
+fn one_move_uses_at_most_the_limit_of_its_asset() {
+	setup(RESERVE);
+	// More than `LIMIT`, while `RESERVE` has enough for it.
+	set_metered_asset_cost(Weight::from_parts(5, 5), LIMIT);
+	let xcm = Xcm::<TestCall>::builder_unsafe().withdraw_asset(metered_asset(10)).build();
+
+	let outcome = execute(xcm);
+
+	assert_eq!(
+		outcome,
+		Outcome::Incomplete {
+			used: INSTRUCTIONS + LIMIT,
+			error: InstructionError {
+				index: 0,
+				error: XcmError::FailedToTransactAsset("out of metered weight"),
+			},
+		}
+	);
+	assert_eq!(metered_balance(SENDER), 10);
 }
 
 #[test]

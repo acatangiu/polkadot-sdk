@@ -22,7 +22,7 @@ use frame_support::{
 	traits::{
 		fungible::{Balanced, Credit, Imbalance, Inspect},
 		tokens::imbalance::{ImbalanceAccounting, UnsafeManualAccounting},
-		Contains, Get, Imbalance as ImbalanceT, OnUnbalanced as OnUnbalancedT,
+		Get, Imbalance as ImbalanceT, OnUnbalanced as OnUnbalancedT,
 	},
 	weights::{
 		constants::{WEIGHT_PROOF_SIZE_PER_MB, WEIGHT_REF_TIME_PER_SECOND},
@@ -35,7 +35,7 @@ use xcm::{
 	RECURSION_LIMIT,
 };
 use xcm_executor::{
-	traits::{WeightBounds, WeightTrader},
+	traits::{TransactAsset, WeightBounds, WeightTrader},
 	AssetsInHolding,
 };
 
@@ -244,27 +244,26 @@ impl TakeRevenue for () {
 /// The constant `Get` type parameter should be the fungible ID, the amount of it required for one
 /// second of weight and the amount required for 1 MB of proof.
 /// A [`WeightBounds`] that weighs like `Inner` and gives a `Reserve` of metered weight to each
-/// message that names an asset matched by `Metered`.
+/// message that names an asset that `Transactor` uses metered weight for.
 ///
-/// `Metered` matches the assets whose `AssetTransactor` does work that is metered while it runs
-/// (see [`xcm_executor::metered_weight`]), such as calling a smart contract. `Inner` weighs the
-/// instructions that move them like any other asset: the work that depends on the asset is
-/// paid for as it is used, out of the reserve.
+/// `Transactor` is the `AssetTransactor` of the XCM executor. It uses metered weight for the
+/// assets it has a [`TransactAsset::metered_weight_limit`] for, such as those whose transfers
+/// call a smart contract. `Inner` weighs the instructions that move them like any other asset:
+/// the work that depends on the asset is paid for as it is used, out of the reserve.
 ///
 /// `Reserve` is the most metered weight that one message can use, however many assets it moves.
 /// Only messages that name a metered asset get it, since a metered asset can only get into the
 /// holding register through an instruction that names it. That is an instruction that takes
-/// `Assets`: a wildcard only ever matches what is already in holding. A message that moves a
-/// metered asset without this weigher matching it has no metered weight, and fails to move it.
-pub struct WithMeteredWeightReserve<Inner, Metered, Reserve>(
-	PhantomData<(Inner, Metered, Reserve)>,
+/// `Assets`: a wildcard only ever matches what is already in holding.
+pub struct WithMeteredWeightReserve<Inner, Transactor, Reserve>(
+	PhantomData<(Inner, Transactor, Reserve)>,
 );
 
-impl<C, Inner, Metered, Reserve> WeightBounds<C>
-	for WithMeteredWeightReserve<Inner, Metered, Reserve>
+impl<C, Inner, Transactor, Reserve> WeightBounds<C>
+	for WithMeteredWeightReserve<Inner, Transactor, Reserve>
 where
 	Inner: WeightBounds<C>,
-	Metered: Contains<Location>,
+	Transactor: TransactAsset,
 	Reserve: Get<Weight>,
 {
 	fn weight(message: &mut Xcm<C>, weight_limit: Weight) -> Result<Weight, InstructionError> {
@@ -276,7 +275,7 @@ where
 	}
 
 	fn metered_weight_reserve(message: &Xcm<C>) -> Weight {
-		if names_asset_of::<Metered, C>(&message.0, 0) {
+		if names_metered_asset::<Transactor, C>(&message.0, 0) {
 			Reserve::get()
 		} else {
 			Weight::zero()
@@ -284,13 +283,22 @@ where
 	}
 }
 
-/// Whether `instructions`, or a program nested in them, name an asset matched by `Ids`.
-fn names_asset_of<Ids: Contains<Location>, C>(instructions: &[Instruction<C>], depth: u8) -> bool {
+/// Whether `instructions`, or a program nested in them, name an asset that `Transactor` uses
+/// metered weight for.
+fn names_metered_asset<Transactor: TransactAsset, C>(
+	instructions: &[Instruction<C>],
+	depth: u8,
+) -> bool {
 	// A message nested this deep is not executed. Counting it in is the safe answer.
 	if depth > RECURSION_LIMIT {
 		return true;
 	}
-	let any_of = |assets: &Assets| assets.inner().iter().any(|asset| Ids::contains(&asset.id.0));
+	let any_of = |assets: &Assets| {
+		assets
+			.inner()
+			.iter()
+			.any(|asset| Transactor::metered_weight_limit(asset) != Weight::zero())
+	};
 	instructions.iter().any(|instruction| match instruction {
 		WithdrawAsset(assets) |
 		ReserveAssetDeposited(assets) |
@@ -300,7 +308,7 @@ fn names_asset_of<Ids: Contains<Location>, C>(instructions: &[Instruction<C>], d
 		TransferReserveAsset { assets, .. } |
 		ExchangeAsset { want: assets, .. } => any_of(assets),
 		SetAppendix(xcm) | SetErrorHandler(xcm) | ExecuteWithOrigin { xcm, .. } => {
-			names_asset_of::<Ids, C>(&xcm.0, depth + 1)
+			names_metered_asset::<Transactor, C>(&xcm.0, depth + 1)
 		},
 		_ => false,
 	})

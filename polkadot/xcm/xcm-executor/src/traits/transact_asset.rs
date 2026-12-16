@@ -16,6 +16,7 @@
 
 use crate::{AssetsInHolding, Weight};
 use core::result::Result;
+use sp_weights::WeightMeter;
 use xcm::latest::{Asset, Error as XcmError, Location, Result as XcmResult, XcmContext};
 
 /// Facility for asset transacting.
@@ -87,16 +88,33 @@ pub trait TransactAsset {
 		Err((what, XcmError::Unimplemented))
 	}
 
-	/// Identical to `deposit_asset` but returning the surplus, if any.
+	/// Identical to `deposit_asset`, for a caller that provides metered weight.
 	///
-	/// Return the difference between the worst-case weight and the actual weight consumed.
-	/// This can be zero most of the time unless there's some metering involved.
-	fn deposit_asset_with_surplus(
+	/// See [`Self::metered_weight_limit`]. An implementation that uses metered weight must not
+	/// use more than `meter` has left, and must record what it used in `meter`, also when it
+	/// fails.
+	fn deposit_asset_metered(
 		what: AssetsInHolding,
 		who: &Location,
 		context: Option<&XcmContext>,
-	) -> Result<Weight, (AssetsInHolding, XcmError)> {
-		Self::deposit_asset(what, who, context).map(|()| Weight::zero())
+		_meter: &mut WeightMeter,
+	) -> Result<(), (AssetsInHolding, XcmError)> {
+		Self::deposit_asset(what, who, context)
+	}
+
+	/// The most metered weight that one withdrawal or one deposit of `what` may use, or zero
+	/// if moving `what` uses none.
+	///
+	/// Metered weight is weight that is not part of the benchmarked weight of the instruction
+	/// that moves the asset, because it is only known once the work is done: an asset whose
+	/// transfers call a smart contract is the typical case. The XCM executor gives the
+	/// `_metered` methods a meter with the weight that the message may use for it, and charges
+	/// the message for what they recorded as used. The other methods have no metered weight: an
+	/// implementation that needs some must fail in them.
+	///
+	/// When composed as a tuple, the highest limit of all type-items is returned.
+	fn metered_weight_limit(_what: &Asset) -> Weight {
+		Weight::zero()
 	}
 
 	/// Withdraw the given asset from the consensus system.
@@ -116,16 +134,18 @@ pub trait TransactAsset {
 		Err(XcmError::Unimplemented)
 	}
 
-	/// Withdraw assets returning surplus.
+	/// Identical to `withdraw_asset`, for a caller that provides metered weight.
 	///
-	/// The surplus is the difference between the worst-case weight and the actual weight consumed.
-	/// This can be zero most of the time unless there's some metering involved.
-	fn withdraw_asset_with_surplus(
+	/// See [`Self::metered_weight_limit`]. An implementation that uses metered weight must not
+	/// use more than `meter` has left, and must record what it used in `meter`, also when it
+	/// fails.
+	fn withdraw_asset_metered(
 		what: &Asset,
 		who: &Location,
 		maybe_context: Option<&XcmContext>,
-	) -> Result<(AssetsInHolding, Weight), XcmError> {
-		Self::withdraw_asset(what, who, maybe_context).map(|assets| (assets, Weight::zero()))
+		_meter: &mut WeightMeter,
+	) -> Result<AssetsInHolding, XcmError> {
+		Self::withdraw_asset(what, who, maybe_context)
 	}
 
 	/// Move an `asset` `from` one location in `to` another location.
@@ -146,18 +166,19 @@ pub trait TransactAsset {
 		Err(XcmError::Unimplemented)
 	}
 
-	/// Identical to `internal_transfer_asset` but returning the surplus, if any.
+	/// Identical to `internal_transfer_asset`, for a caller that provides metered weight.
 	///
-	/// The surplus is the difference between the worst-case weight and the actual
-	/// consumed weight.
-	/// This can be zero usually if there's no metering involved.
-	fn internal_transfer_asset_with_surplus(
+	/// See [`Self::metered_weight_limit`]. An implementation that uses metered weight must not
+	/// use more than `meter` has left, and must record what it used in `meter`, also when it
+	/// fails.
+	fn internal_transfer_asset_metered(
 		asset: &Asset,
 		from: &Location,
 		to: &Location,
 		context: &XcmContext,
-	) -> Result<(Asset, Weight), XcmError> {
-		Self::internal_transfer_asset(asset, from, to, context).map(|asset| (asset, Weight::zero()))
+		_meter: &mut WeightMeter,
+	) -> Result<Asset, XcmError> {
+		Self::internal_transfer_asset(asset, from, to, context)
 	}
 
 	/// Move an `asset` `from` one location in `to` another location.
@@ -184,29 +205,28 @@ pub trait TransactAsset {
 		}
 	}
 
-	/// Identical to `transfer_asset` but returning the surplus, if any.
+	/// Identical to `transfer_asset`, for a caller that provides metered weight.
 	///
-	/// The surplus is the difference between the worst-case weight and the actual
-	/// consumed weight.
-	/// This can be zero usually if there's no metering involved.
-	fn transfer_asset_with_surplus(
+	/// See [`Self::metered_weight_limit`]. A transfer that falls back to a withdrawal and a
+	/// deposit may use that limit twice.
+	fn transfer_asset_metered(
 		asset: &Asset,
 		from: &Location,
 		to: &Location,
 		context: &XcmContext,
-	) -> Result<(Asset, Weight), XcmError> {
-		match Self::internal_transfer_asset_with_surplus(asset, from, to, context) {
+		meter: &mut WeightMeter,
+	) -> Result<Asset, XcmError> {
+		match Self::internal_transfer_asset_metered(asset, from, to, context, meter) {
 			Err(XcmError::AssetNotFound | XcmError::Unimplemented) => {
-				let (credit, withdraw_surplus) =
-					Self::withdraw_asset_with_surplus(asset, from, Some(context))?;
-				let deposit_surplus = Self::deposit_asset_with_surplus(credit, to, Some(context))
-					.map_err(|(unspent, error)| {
-					// best effort try to return the assets to original owner
-					let _ = Self::deposit_asset(unspent, from, Some(context));
-					error
-				})?;
-				let total_surplus = withdraw_surplus.saturating_add(deposit_surplus);
-				Ok((asset.clone(), total_surplus))
+				let credit = Self::withdraw_asset_metered(asset, from, Some(context), meter)?;
+				Self::deposit_asset_metered(credit, to, Some(context), meter).map_err(
+					|(unspent, error)| {
+						// best effort try to return the assets to original owner
+						let _ = Self::deposit_asset_metered(unspent, from, Some(context), meter);
+						error
+					},
+				)?;
+				Ok(asset.clone())
 			},
 			result => result,
 		}
@@ -293,13 +313,14 @@ impl TransactAsset for Tuple {
 		Err((what, XcmError::AssetNotFound))
 	}
 
-	fn deposit_asset_with_surplus(
+	fn deposit_asset_metered(
 		mut what: AssetsInHolding,
 		who: &Location,
 		context: Option<&XcmContext>,
-	) -> Result<Weight, (AssetsInHolding, XcmError)> {
+		meter: &mut WeightMeter,
+	) -> Result<(), (AssetsInHolding, XcmError)> {
 		for_tuples!( #(
-			match Tuple::deposit_asset_with_surplus(what, who, context) {
+			match Tuple::deposit_asset_metered(what, who, context, meter) {
 				Err((unspent, XcmError::AssetNotFound)) | Err((unspent, XcmError::Unimplemented)) => {
 					what = unspent;
 					// continue
@@ -308,7 +329,7 @@ impl TransactAsset for Tuple {
 			}
 		)* );
 		tracing::trace!(
-			target: "xcm::TransactAsset::deposit_asset_with_surplus",
+			target: "xcm::TransactAsset::deposit_asset_metered",
 			?what,
 			?who,
 			?context,
@@ -338,19 +359,28 @@ impl TransactAsset for Tuple {
 		Err(XcmError::AssetNotFound)
 	}
 
-	fn withdraw_asset_with_surplus(
+	fn metered_weight_limit(what: &Asset) -> Weight {
+		let mut limit = Weight::zero();
+		for_tuples!( #(
+			limit = limit.max(Tuple::metered_weight_limit(what));
+		)* );
+		limit
+	}
+
+	fn withdraw_asset_metered(
 		what: &Asset,
 		who: &Location,
 		maybe_context: Option<&XcmContext>,
-	) -> Result<(AssetsInHolding, Weight), XcmError> {
+		meter: &mut WeightMeter,
+	) -> Result<AssetsInHolding, XcmError> {
 		for_tuples!( #(
-			match Tuple::withdraw_asset_with_surplus(what, who, maybe_context) {
+			match Tuple::withdraw_asset_metered(what, who, maybe_context, meter) {
 				Err(XcmError::AssetNotFound) | Err(XcmError::Unimplemented) => (),
 				r => return r,
 			}
 		)* );
 		tracing::trace!(
-			target: "xcm::TransactAsset::withdraw_asset_with_surplus",
+			target: "xcm::TransactAsset::withdraw_asset_metered",
 			?what,
 			?who,
 			?maybe_context,
@@ -382,20 +412,21 @@ impl TransactAsset for Tuple {
 		Err(XcmError::AssetNotFound)
 	}
 
-	fn internal_transfer_asset_with_surplus(
+	fn internal_transfer_asset_metered(
 		what: &Asset,
 		from: &Location,
 		to: &Location,
 		context: &XcmContext,
-	) -> Result<(Asset, Weight), XcmError> {
+		meter: &mut WeightMeter,
+	) -> Result<Asset, XcmError> {
 		for_tuples!( #(
-			match Tuple::internal_transfer_asset_with_surplus(what, from, to, context) {
+			match Tuple::internal_transfer_asset_metered(what, from, to, context, meter) {
 				Err(XcmError::AssetNotFound) | Err(XcmError::Unimplemented) => (),
 				r => return r,
 			}
 		)* );
 		tracing::trace!(
-			target: "xcm::TransactAsset::internal_transfer_asset_with_surplus",
+			target: "xcm::TransactAsset::internal_transfer_asset_metered",
 			?what,
 			?from,
 			?to,
