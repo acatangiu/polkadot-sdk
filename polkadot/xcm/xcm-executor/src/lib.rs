@@ -1084,7 +1084,7 @@ impl<Config: config::Config> XcmExecutor<Config> {
 		let deposit_limit_of =
 			|filter: &AssetFilter| limit_of(&self.holding.min(filter), METERED_CALLS_PER_DEPOSIT);
 		match instr {
-			WithdrawAsset(assets) => limit_of(assets, 1),
+			WithdrawAsset(assets) | ClaimAsset { assets, .. } => limit_of(assets, 1),
 			TransferAsset { assets, .. } | TransferReserveAsset { assets, .. } => {
 				limit_of(assets, METERED_CALLS_PER_TRANSFER)
 			},
@@ -1788,11 +1788,12 @@ impl<Config: config::Config> XcmExecutor<Config> {
 				self.ensure_can_subsume_assets(assets.len())?;
 				self.transactional_process(|self_ref| {
 					let origin = self_ref.origin_ref().ok_or(XcmError::BadOrigin)?;
-					let claimed = Config::AssetTrap::claim_assets(
+					let claimed = Config::AssetTrap::claim_assets_metered(
 						origin,
 						&ticket,
 						&assets,
 						&self_ref.context,
+						meter,
 					)
 					.ok_or(XcmError::UnknownClaim)?;
 					self_ref.holding.subsume_assets(claimed);
