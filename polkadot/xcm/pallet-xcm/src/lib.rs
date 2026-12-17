@@ -398,7 +398,9 @@ pub mod pallet {
 		///
 		/// Assets dropped by the executor are deposited to this location through the executor's
 		/// `AssetTransactor` and claims withdraw from it again, so trapped assets always sit
-		/// in a balance. It must be a local location that both [`Self::SovereignAccountOf`] and the
+		/// in a balance. An `AssetTransactor` can do otherwise for an asset that it cannot move
+		/// here, as long as the asset stays held, see `TransactAsset::trap_asset`. It must be a
+		/// local location that both [`Self::SovereignAccountOf`] and the
 		/// `AssetTransactor` convert to the same account; chains with 32-byte account ids can use
 		/// [`AccountId32TrapLocation`].
 		///
@@ -4185,8 +4187,9 @@ impl<T: Config> DropAssets for Pallet<T> {
 			weight.saturating_accrue(Self::trap_deposit_weight(&assets, &trap_location));
 			let recorded = assets.len() as u64;
 			weight.saturating_accrue(db_weight.reads_writes(recorded, recorded));
-			// Without metered weight: an asset that needs some to be moved cannot be trapped.
-			let deposit = <T::XcmExecutor as XcmAssetTransfers>::AssetTransactor::deposit_asset(
+			// By default this deposits into the trap account. There is no metered weight for it:
+			// a transactor that needs some to move an asset traps it where it is.
+			let deposit = <T::XcmExecutor as XcmAssetTransfers>::AssetTransactor::trap_asset(
 				single,
 				&trap_location,
 				Some(context),
@@ -4290,8 +4293,10 @@ impl<T: Config> Pallet<T> {
 					if Self::take_held_trap(&claimer, version, asset).is_err() {
 						return TransactionOutcome::Rollback(Ok(None));
 					}
+					// The asset is off the records: have the transactor hand it out from where it
+					// was trapped, the trap account by default.
 					let withdrawn =
-						<T::XcmExecutor as XcmAssetTransfers>::AssetTransactor::withdraw_asset(
+						<T::XcmExecutor as XcmAssetTransfers>::AssetTransactor::claim_trapped_asset(
 							asset,
 							&trap_location,
 							Some(context),
